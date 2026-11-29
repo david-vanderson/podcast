@@ -563,7 +563,7 @@ fn mainGui() !void {
 
     if (g_db) |db| {
         _ = db;
-        var paned = dvui.paned(@src(), .{ .direction = .horizontal, .collapsed_size = 400 }, .{ .expand = .both, .background = false });
+        var paned = dvui.paned(@src(), .{ .direction = .horizontal, .collapsed_size = 600 }, .{ .expand = .both, .background = false });
         const collapsed = paned.collapsed();
 
         if (paned.showFirst()) try podcastSide(paned);

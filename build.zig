@@ -50,13 +50,13 @@ pub fn build(b: *std.Build) !void {
     exe.root_module.linkLibrary(ffmpeg_dep.artifact("ffmpeg"));
     exe.root_module.linkLibrary(libxml2_dep.artifact("xml"));
 
-    const compile_step = b.step("compile-" ++ "podcast", "Compile " ++ "podcast");
+    const compile_step = b.step("compile", "Compile " ++ "podcast");
     compile_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
     b.getInstallStep().dependOn(compile_step);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(compile_step);
 
-    const run_step = b.step("podcast", "Run " ++ "podcast");
+    const run_step = b.step("run", "Run " ++ "podcast");
     run_step.dependOn(&run_cmd.step);
 }

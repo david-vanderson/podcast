@@ -2,7 +2,8 @@
 [Desktop Entry]
 Name=Podcasts
 Comment=Listen to Podcasts
-Exec=env SDL_VIDEODRIVER=wayland WAYLAND_DISPLAY=wayland-0 /home/furios/podcast
+Exec=env SDL_VIDEODRIVER=wayland WAYLAND_DISPLAY=wayland-0 /home/furios/apps/podcast/podcast
+Path=/home/furios/apps/podcast
 #Terminal=false
 Terminal=true
 X-MultipleArgs=false
