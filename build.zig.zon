@@ -2,6 +2,7 @@
     .name = .podcast,
     .fingerprint = 0xd7e805bd4e05699e,
     .version = "0.0.1",
+    .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .dvui = .{
             .path = "../dvui",

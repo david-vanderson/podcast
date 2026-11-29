@@ -1,3 +1,0 @@
-[submodule "libs/mach-freetype"]
-	path = libs/mach-freetype
-	url = https://github.com/hexops/mach-freetype.git
