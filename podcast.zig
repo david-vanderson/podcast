@@ -69,7 +69,6 @@ pub fn appInit(win: *dvui.Window) !void {
         std.debug.print("SDL_OpenAudioDevice error: {s}\n", .{Backend.c.SDL_GetError()});
         return error.BackendError;
     };
-    defer Backend.c.SDL_DestroyAudioStream(audio_device);
 
     _ = Backend.c.SDL_GetAudioStreamFormat(audio_device, null, &audio_spec);
 
@@ -94,19 +93,25 @@ pub fn appInit(win: *dvui.Window) !void {
 
     std.debug.print("spec_str: {s} channel_str {s}\n", .{ spec_str, channel_str });
 
+    const pt = try std.Thread.spawn(.{}, playback_thread, .{});
+    pt.detach();
+
+    bgtasks = std.array_list.Managed(Task).init(gpa);
+
     // FIXME
-    //const pt = try std.Thread.spawn(.{}, playback_thread, .{});
-    //pt.detach();
-
-    //bgtasks = std.array_list.Managed(Task).init(gpa);
-
     //const bgt = try std.Thread.spawn(.{}, bg_thread, .{});
     //bgt.detach();
 }
 
 // Run as app is shutting down before dvui.Window.deinit()
 pub fn appDeinit(_: *dvui.Window) void {
-    // good place to free anything you've allocated with win.gpa
+    audio_mutex.lockUncancelable(dvui.io);
+    pause();
+    audio_mutex.unlock(dvui.io);
+
+    // TODO: do we need to clean up the playback_thread or the bg_thread?
+
+    Backend.c.SDL_DestroyAudioStream(audio_device);
 }
 
 pub fn appFrame() !dvui.App.Result {
@@ -660,10 +665,12 @@ fn podcastSide(paned: *dvui.PanedWidget) !void {
         var dialog = dvui.floatingWindow(@src(), .{ .modal = true, .open_flag = &add_rss_dialog }, .{});
         defer dialog.deinit();
 
-        dvui.labelNoFmt(@src(), "Add RSS Feed", .{}, .{ .gravity_x = 0.5, .gravity_y = 0.5 });
+        dialog.dragAreaSet(dvui.windowHeader(.{ .title = "Add RSS Feed", .open_flag = &add_rss_dialog }));
+
+        //dvui.labelNoFmt(@src(), "Add RSS Feed", .{}, .{ .gravity_x = 0.5, .gravity_y = 0.5 });
 
         const msize = dvui.TextEntryWidget.defaults.fontGet().textSize("M");
-        var te = dvui.textEntry(@src(), .{}, .{ .gravity_x = 0.5, .gravity_y = 0.5, .min_size_content = .{ .w = msize.w * 26.0, .h = msize.h } });
+        var te = dvui.textEntry(@src(), .{}, .{ .min_size_content = .{ .w = msize.w * 26.0, .h = msize.h } });
         const text = te.textGet();
         if (dvui.firstFrame(te.data().id)) {
             dvui.focusWidget(te.wd.id, null, null);
@@ -996,21 +1003,18 @@ fn player() !void {
             if (episode_id) |_| {
                 speed = try dbRow(dvui.currentWindow().arena(), "SELECT speed FROM podcast WHERE rowid = ?", f32, .{episode.podcast_id}) orelse 1.0;
                 if (speed == 0) speed = 1.0;
-                speed = @min(2.0, @max(0.5, speed));
+                speed = @min(2.0, @max(0.8, speed));
             }
 
             //try dvui.label(@src(), "{d:.2}", .{speed}, .{});
 
             if (dvui.buttonIcon(@src(), "speed down", dvui.entypo.minus, .{}, .{}, .{ .min_size_content = .{ .h = 18 } })) {
                 speed -= 0.1;
-                speed = @max(0.5, speed);
+                speed = @max(0.8, speed);
                 _ = dbRow(dvui.currentWindow().arena(), "UPDATE podcast SET speed=? WHERE rowid=?", i32, .{ speed, episode.podcast_id }) catch {};
             }
 
             const entries = [_][]const u8{
-                "0.5x",
-                "0.6x",
-                "0.7x",
                 "0.8x",
                 "0.9x",
                 "1.0x",
@@ -1025,10 +1029,10 @@ fn player() !void {
                 "1.9x",
                 "2.0x",
             };
-            var choice: usize = @intFromFloat(@round((speed - 0.5) / 0.1));
+            var choice: usize = @intFromFloat(@round((speed - 0.8) / 0.1));
 
             if (dvui.dropdown(@src(), &entries, .{ .choice = &choice }, .{}, .{ .expand = .vertical, .min_size_content = .{ .w = 50 } })) {
-                speed = 0.5 + 0.1 * @as(f32, @floatFromInt(choice));
+                speed = 0.8 + 0.1 * @as(f32, @floatFromInt(choice));
                 _ = dbRow(dvui.currentWindow().arena(), "UPDATE podcast SET speed=? WHERE rowid=?", i32, .{ speed, episode.podcast_id }) catch {};
             }
 
@@ -1461,7 +1465,7 @@ fn playback_thread() !void {
                     inputs.?.next = null;
 
                     audio_mutex.lockUncancelable(dvui.io);
-                    const filtergraph = try std.fmt.bufPrintZ(&buf, "aresample={d},aformat=sample_fmts={s}:channel_layouts={s},atempo={d}", .{ audio_spec.freq, spec_str, channel_str, current_speed });
+                    const filtergraph = try std.fmt.bufPrintSentinel(&buf, "aresample={d},aformat=sample_fmts={s}:channel_layouts={s},atempo={d}", .{ audio_spec.freq, spec_str, channel_str, current_speed }, 0);
                     audio_mutex.unlock(dvui.io);
                     std.debug.print("filtergraph {s}\n", .{filtergraph});
 
