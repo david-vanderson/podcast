@@ -4,51 +4,116 @@ const Backend = dvui.backend;
 
 const sqlite = @import("sqlite");
 
-pub const c = @cImport({
-    @cDefine("_XOPEN_SOURCE", "1");
-    @cInclude("time.h");
-
-    @cInclude("locale.h");
-
-    @cInclude("curl/curl.h");
-
-    @cInclude("libxml/parser.h");
-
-    @cDefine("LIBXML_XPATH_ENABLED", "1");
-    @cInclude("libxml/xpath.h");
-    @cInclude("libxml/xpathInternals.h");
-
-    @cInclude("libavformat/avformat.h");
-    @cInclude("libavcodec/avcodec.h");
-    @cInclude("libavfilter/avfilter.h");
-    @cInclude("libavfilter/buffersink.h");
-    @cInclude("libavfilter/buffersrc.h");
-    @cInclude("libavutil/opt.h");
-});
+pub const c = @import("c");
 
 // when set to true:
 // - looks for url-{hash}.xml file instead of fetching feed from network
 // - doesn't download episodes
 const DEBUG = false;
 
-var gpa_instance = std.heap.GeneralPurposeAllocator(.{}){};
-const gpa = gpa_instance.allocator();
-
 const db_name = "podcast-db.sqlite3";
 var g_db: ?sqlite.Db = null;
 
-var g_arena_allocator = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-const g_arena = g_arena_allocator.allocator();
-
 var g_quit = false;
 
-var g_win: dvui.Window = undefined;
+var g_win: *dvui.Window = undefined;
 var g_podcast_id_on_right: usize = 0;
 
 // protected by bgtask_mutex
-var bgtask_mutex = std.Thread.Mutex{};
-var bgtask_condition = std.Thread.Condition{};
+var bgtask_mutex: std.Io.Mutex = .init;
+var bgtask_condition: std.Io.Condition = .init;
 var bgtasks: std.array_list.Managed(Task) = undefined;
+
+// To be a dvui App:
+// * declare "dvui_app"
+// * expose the backend's main function
+// * use the backend's log function
+pub const dvui_app: dvui.App = .{
+    .config = .{
+        .options = .{
+            .size = .{ .w = 800.0, .h = 600.0 },
+            .min_size = .{ .w = 250.0, .h = 350.0 },
+            .title = "Podcast",
+            .org = "dvui",
+            .app = "Podcast",
+        },
+    },
+    .frameFn = appFrame,
+    .initFn = appInit,
+    .deinitFn = appDeinit,
+};
+pub const main = dvui.App.main;
+pub const panic = dvui.App.panic;
+pub const std_options: std.Options = .{
+    .logFn = dvui.App.logFn,
+};
+
+var orig_content_scale: f32 = 1.0;
+var gpa: std.mem.Allocator = undefined;
+
+// Runs before the first frame, after backend and dvui.Window.init()
+// - runs between win.begin()/win.end()
+pub fn appInit(win: *dvui.Window) !void {
+    g_win = win;
+    orig_content_scale = win.content_scale;
+    gpa = win.gpa;
+
+    try dbInit(win.arena());
+
+    if (!Backend.c.SDL_InitSubSystem(Backend.c.SDL_INIT_AUDIO)) {
+        std.debug.print("Couldn't initialize SDL audio: {s}\n", .{Backend.c.SDL_GetError()});
+        return error.BackendError;
+    }
+
+    audio_device = Backend.c.SDL_OpenAudioDeviceStream(Backend.c.SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, null, audio_callback, null) orelse {
+        std.debug.print("SDL_OpenAudioDevice error: {s}\n", .{Backend.c.SDL_GetError()});
+        return error.BackendError;
+    };
+    defer Backend.c.SDL_DestroyAudioStream(audio_device);
+
+    _ = Backend.c.SDL_GetAudioStreamFormat(audio_device, null, &audio_spec);
+
+    std.debug.print("audio spec: {}\n", .{audio_spec});
+
+    channel_str = switch (audio_spec.channels) {
+        1 => "mono",
+        2 => "stereo",
+        else => {
+            std.debug.print("TODO: support {d} channel audio\n", .{audio_spec.channels});
+            return error.TOO_MANY_CHANNELS;
+        },
+    };
+
+    spec_str = switch (audio_spec.format) {
+        Backend.c.SDL_AUDIO_S16 => "s16",
+        else => {
+            std.debug.print("TODO: support {d} format audio\n", .{audio_spec.format});
+            return error.UNKNOWN_FORMAT;
+        },
+    };
+
+    std.debug.print("spec_str: {s} channel_str {s}\n", .{ spec_str, channel_str });
+
+    // FIXME
+    //const pt = try std.Thread.spawn(.{}, playback_thread, .{});
+    //pt.detach();
+
+    //bgtasks = std.array_list.Managed(Task).init(gpa);
+
+    //const bgt = try std.Thread.spawn(.{}, bg_thread, .{});
+    //bgt.detach();
+}
+
+// Run as app is shutting down before dvui.Window.deinit()
+pub fn appDeinit(_: *dvui.Window) void {
+    // good place to free anything you've allocated with win.gpa
+}
+
+pub fn appFrame() !dvui.App.Result {
+    try mainGui();
+
+    return .ok;
+}
 
 const Task = struct {
     kind: enum {
@@ -83,7 +148,7 @@ fn dbError(comptime fmt: []const u8, args: anytype) !void {
     var buf: [512]u8 = undefined;
     const msg = std.fmt.bufPrint(&buf, fmt, args) catch "fmt.bufPrint error";
 
-    dvui.dialog(@src(), .{}, .{ .window = &g_win, .title = "DB Error", .message = msg, .callafterFn = dbErrorCallafter });
+    dvui.dialog(@src(), .{}, .{ .window = g_win, .title = "DB Error", .message = msg, .callafterFn = dbErrorCallafter });
 }
 
 fn dbRow(arena: std.mem.Allocator, comptime query: []const u8, comptime return_type: type, values: anytype) !?return_type {
@@ -308,7 +373,7 @@ fn bgFetchFeed(arena: std.mem.Allocator, rowid: u32, url: []const u8) !void {
         var fifo = std.io.Writer.Allocating.init(arena);
         try tryCurl(c.curl_easy_setopt(easy, c.CURLOPT_WRITEDATA, &fifo));
         tryCurl(c.curl_easy_perform(easy)) catch |err| {
-            dvui.dialog(@src(), .{}, .{ .window = &g_win, .title = "Network Error", .message = try std.fmt.allocPrint(arena, "curl error {any}\ntrying to fetch url:\n{s}", .{ err, url }) });
+            dvui.dialog(@src(), .{}, .{ .window = g_win, .title = "Network Error", .message = try std.fmt.allocPrint(arena, "curl error {any}\ntrying to fetch url:\n{s}", .{ err, url }) });
         };
         var code: isize = 0;
         try tryCurl(c.curl_easy_getinfo(easy, c.CURLINFO_RESPONSE_CODE, &code));
@@ -475,14 +540,16 @@ fn bgFetchFeed(arena: std.mem.Allocator, rowid: u32, url: []const u8) !void {
 }
 
 fn bgUpdateFeed(arena: std.mem.Allocator, rowid: u32) !void {
-    std.debug.print("bgUpdateFeed {d}\n", .{rowid});
-    if (try dbRow(arena, "SELECT url FROM podcast WHERE rowid = ?", []const u8, .{rowid})) |url| {
-        std.debug.print("  updating url {s}\n", .{url});
-        var timer = try std.time.Timer.start();
-        try bgFetchFeed(arena, rowid, url);
-        const timens = timer.read();
-        std.debug.print("  fetch took {d}ms\n", .{timens / 1000000});
-    }
+    std.debug.print("bgUpdateFeed {d} TODO\n", .{rowid});
+    _ = arena;
+    // FIXME
+    //if (try dbRow(arena, "SELECT url FROM podcast WHERE rowid = ?", []const u8, .{rowid})) |url| {
+    //    std.debug.print("  updating url {s}\n", .{url});
+    //    var timer = try std.time.Timer.start();
+    //    try bgFetchFeed(arena, rowid, url);
+    //    const timens = timer.read();
+    //    std.debug.print("  fetch took {d}ms\n", .{timens / 1000000});
+    //}
 }
 
 fn mainGui() !void {
@@ -508,116 +575,6 @@ fn mainGui() !void {
 var channel_str: []const u8 = "stereo";
 var spec_str: []const u8 = "s16";
 
-pub fn main() !void {
-    var backend = try Backend.initWindow(.{
-        .allocator = gpa,
-        .size = .{ .w = 360.0, .h = 600.0 },
-        .vsync = true,
-        .title = "Podcast",
-        //.icon = window_icon_png, // can also call setIconFromFileContent()
-    });
-    defer backend.deinit();
-
-    g_win = try dvui.Window.init(@src(), gpa, backend.backend(), .{});
-    g_win.snap_to_pixels = true;
-    defer g_win.deinit();
-
-    const winSize = backend.windowSize();
-    const pxSize = backend.pixelSize();
-    std.debug.print("initial window logical {f} pixels {f} natural scale {d} initial content scale {d} snap_to_pixels {}\n", .{ winSize, pxSize, pxSize.w / winSize.w, backend.initial_scale, g_win.snap_to_pixels });
-
-    defer g_arena_allocator.deinit();
-    {
-        dbInit(g_arena) catch |err| switch (err) {
-            error.DB_ERROR => {},
-            else => return err,
-        };
-        _ = g_arena_allocator.reset(.retain_capacity);
-    }
-
-    if (!Backend.c.SDL_InitSubSystem(Backend.c.SDL_INIT_AUDIO)) {
-        std.debug.print("Couldn't initialize SDL audio: {s}\n", .{Backend.c.SDL_GetError()});
-        return error.BackendError;
-    }
-
-    audio_device = Backend.c.SDL_OpenAudioDeviceStream(Backend.c.SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, null, audio_callback, null) orelse {
-        std.debug.print("SDL_OpenAudioDevice error: {s}\n", .{Backend.c.SDL_GetError()});
-        return error.BackendError;
-    };
-    defer Backend.c.SDL_DestroyAudioStream(audio_device);
-
-    _ = Backend.c.SDL_GetAudioStreamFormat(audio_device, null, &audio_spec);
-
-    std.debug.print("audio spec: {}\n", .{audio_spec});
-
-    channel_str = switch (audio_spec.channels) {
-        1 => "mono",
-        2 => "stereo",
-        else => {
-            std.debug.print("TODO: support {d} channel audio\n", .{audio_spec.channels});
-            return error.TOO_MANY_CHANNELS;
-        },
-    };
-
-    spec_str = switch (audio_spec.format) {
-        Backend.c.SDL_AUDIO_S16 => "s16",
-        else => {
-            std.debug.print("TODO: support {d} format audio\n", .{audio_spec.format});
-            return error.UNKNOWN_FORMAT;
-        },
-    };
-
-    std.debug.print("spec_str: {s} channel_str {s}\n", .{ spec_str, channel_str });
-
-    const pt = try std.Thread.spawn(.{}, playback_thread, .{});
-    pt.detach();
-
-    bgtasks = std.array_list.Managed(Task).init(gpa);
-
-    const bgt = try std.Thread.spawn(.{}, bg_thread, .{});
-    bgt.detach();
-
-    var interrupted = false;
-
-    main_loop: while (true) {
-        const nstime = g_win.beginWait(interrupted);
-        try g_win.begin(nstime);
-
-        try backend.addAllEvents(&g_win);
-        if (g_quit) break :main_loop;
-
-        _ = Backend.c.SDL_SetRenderDrawColor(backend.renderer, 0, 0, 0, 255);
-        _ = Backend.c.SDL_RenderClear(backend.renderer);
-
-        //_ = dvui.examples.demo();
-
-        mainGui() catch |err| switch (err) {
-            error.DB_ERROR => {},
-            else => return err,
-        };
-
-        // check for quitting
-        for (dvui.events()) |*e| {
-            // assume we only have a single window
-            if (e.evt == .window and e.evt.window.action == .close) break :main_loop;
-            if (e.evt == .app and e.evt.app.action == .quit) break :main_loop;
-        }
-
-        const end_micros = try g_win.end(.{});
-
-        try backend.setCursor(g_win.cursorRequested());
-        try backend.textInputRect(g_win.textInputRequested());
-
-        try backend.renderPresent();
-
-        const wait_event_micros = g_win.waitTime(end_micros);
-
-        interrupted = try backend.waitEventTimeout(wait_event_micros);
-
-        _ = g_arena_allocator.reset(.retain_capacity);
-    }
-}
-
 fn deleteDialogDisplay(id: dvui.Id) !void {
     _ = dvui.dataGet(null, id, "podcast_id", u32);
     try dvui.dialogDisplay(id);
@@ -630,8 +587,8 @@ fn deleteDialogCallafter(id: dvui.Id, response: dvui.enums.DialogResponse) !void
         return;
     };
     if (response == .ok) {
-        _ = try dbRow(g_arena, "DELETE FROM podcast WHERE rowid = ?", u8, .{@as(u32, podcast_id)});
-        _ = try dbRow(g_arena, "DELETE FROM episode WHERE podcast_id = ?", u8, .{@as(u32, podcast_id)});
+        _ = try dbRow(dvui.currentWindow().arena(), "DELETE FROM podcast WHERE rowid = ?", u8, .{@as(u32, podcast_id)});
+        _ = try dbRow(dvui.currentWindow().arena(), "DELETE FROM episode WHERE podcast_id = ?", u8, .{@as(u32, podcast_id)});
         var buf: [100]u8 = undefined;
         dvui.toast(@src(), .{ .message = std.fmt.bufPrint(&buf, "deleted podcast {d}", .{podcast_id}) catch unreachable });
     }
@@ -684,15 +641,15 @@ fn podcastSide(paned: *dvui.PanedWidget) !void {
                         defer stmt.deinit();
 
                         var iter = try stmt.iterator(u32, .{});
-                        while (try iter.nextAlloc(g_arena, .{})) |rowid| {
-                            bgtask_mutex.lock();
+                        while (try iter.nextAlloc(dvui.currentWindow().arena(), .{})) |rowid| {
+                            bgtask_mutex.lockUncancelable(dvui.io);
                             try bgtasks.append(.{ .kind = .update_feed, .rowid = @as(u32, @intCast(rowid)) });
-                            bgtask_mutex.unlock();
-                            bgtask_condition.signal();
+                            bgtask_mutex.unlock(dvui.io);
+                            bgtask_condition.signal(dvui.io);
                         }
                     }
                 }
-                if (dvui.button(@src(), "Toggle Debug Window", .{}, .{})) {
+                if (dvui.button(@src(), "DVUI Debug", .{}, .{})) {
                     dvui.toggleDebugWindow();
                 }
             }
@@ -705,12 +662,9 @@ fn podcastSide(paned: *dvui.PanedWidget) !void {
 
         dvui.labelNoFmt(@src(), "Add RSS Feed", .{}, .{ .gravity_x = 0.5, .gravity_y = 0.5 });
 
-        const TextEntryText = struct {
-            var text = [_]u8{0} ** 1000;
-        };
-
         const msize = dvui.TextEntryWidget.defaults.fontGet().textSize("M");
-        var te = dvui.textEntry(@src(), .{ .text = .{ .buffer = &TextEntryText.text } }, .{ .gravity_x = 0.5, .gravity_y = 0.5, .min_size_content = .{ .w = msize.w * 26.0, .h = msize.h } });
+        var te = dvui.textEntry(@src(), .{}, .{ .gravity_x = 0.5, .gravity_y = 0.5, .min_size_content = .{ .w = msize.w * 26.0, .h = msize.h } });
+        const text = te.textGet();
         if (dvui.firstFrame(te.data().id)) {
             dvui.focusWidget(te.wd.id, null, null);
         }
@@ -720,18 +674,18 @@ fn podcastSide(paned: *dvui.PanedWidget) !void {
         defer box2.deinit();
         if (dvui.button(@src(), "Ok", .{}, .{})) {
             dialog.close();
-            const url = std.mem.trim(u8, &TextEntryText.text, " \x00");
-            const row = try dbRow(g_arena, "SELECT rowid FROM podcast WHERE url = ?", i32, .{url});
+            const url = std.mem.trim(u8, text, " \x00");
+            const row = try dbRow(dvui.currentWindow().arena(), "SELECT rowid FROM podcast WHERE url = ?", i32, .{url});
             if (row) |_| {
-                dvui.dialog(@src(), .{}, .{ .title = "Note", .message = try std.fmt.allocPrint(g_arena, "url already in db:\n\n{s}", .{url}) });
+                dvui.dialog(@src(), .{}, .{ .title = "Note", .message = try std.fmt.allocPrint(dvui.currentWindow().arena(), "url already in db:\n\n{s}", .{url}) });
             } else {
-                _ = try dbRow(g_arena, "INSERT INTO podcast (url, speed) VALUES (?, 1.0)", i32, .{url});
+                _ = try dbRow(dvui.currentWindow().arena(), "INSERT INTO podcast (url, speed) VALUES (?, 1.0)", i32, .{url});
                 if (g_db) |*db| {
                     const rowid = db.getLastInsertRowID();
-                    bgtask_mutex.lock();
+                    bgtask_mutex.lockUncancelable(dvui.io);
                     try bgtasks.append(.{ .kind = .update_feed, .rowid = @as(u32, @intCast(rowid)) });
-                    bgtask_mutex.unlock();
-                    bgtask_condition.signal();
+                    bgtask_mutex.unlock(dvui.io);
+                    bgtask_condition.signal(dvui.io);
                 }
             }
         }
@@ -743,7 +697,7 @@ fn podcastSide(paned: *dvui.PanedWidget) !void {
     var scroll = dvui.scrollArea(@src(), .{}, .{ .expand = .both, .background = false });
 
     if (g_db) |*db| {
-        const num_podcasts = try dbRow(g_arena, "SELECT count(*) FROM podcast", usize, .{});
+        const num_podcasts = try dbRow(dvui.currentWindow().arena(), "SELECT count(*) FROM podcast", usize, .{});
 
         const query = "SELECT rowid FROM podcast";
         var stmt = db.prepare(query) catch {
@@ -754,13 +708,14 @@ fn podcastSide(paned: *dvui.PanedWidget) !void {
 
         var iter = try stmt.iterator(u32, .{});
         var i: usize = 1;
-        while (try iter.nextAlloc(g_arena, .{})) |rowid| {
+        while (try iter.nextAlloc(dvui.currentWindow().arena(), .{})) |rowid| {
             defer i += 1;
 
-            const title = try dbRow(g_arena, "SELECT title FROM podcast WHERE rowid=?", []const u8, .{rowid}) orelse "Error: No Title";
+            const title = try dbRow(dvui.currentWindow().arena(), "SELECT title FROM podcast WHERE rowid=?", []const u8, .{rowid}) orelse "Error: No Title";
             var margin: dvui.Rect = .{ .x = 8, .y = 0, .w = 8, .h = 0 };
             var border: dvui.Rect = .{ .x = 1, .y = 0, .w = 1, .h = 0 };
-            var corner = dvui.Rect.all(0);
+            // FIXME
+            //var corner = dvui.Rect.all(0);
 
             if (i != 1) {
                 border.y = 1;
@@ -769,15 +724,15 @@ fn podcastSide(paned: *dvui.PanedWidget) !void {
             if (i == 1) {
                 margin.y = 8;
                 border.y = 1;
-                corner.x = 9;
-                corner.y = 9;
+                //corner.x = 9;
+                //corner.y = 9;
             }
 
             if (i == num_podcasts) {
                 margin.h = 8;
                 border.h = 1;
-                corner.w = 9;
-                corner.h = 9;
+                //corner.w = 9;
+                //corner.h = 9;
             }
 
             var box = dvui.box(@src(), .{ .dir = .horizontal }, .{
@@ -786,7 +741,7 @@ fn podcastSide(paned: *dvui.PanedWidget) !void {
                 .margin = margin,
                 .border = border,
                 .background = true,
-                .corner_radius = corner,
+                //.corner_radius = corner,
                 .min_size_content = .{ .h = 40 },
             });
             defer box.deinit();
@@ -796,23 +751,23 @@ fn podcastSide(paned: *dvui.PanedWidget) !void {
                     .expand = .ratio,
                     .gravity_y = 0.5,
                 })) {
-                    const num_episodes = (try dbRow(g_arena, "SELECT count(*) FROM episode WHERE podcast_id = ?", u32, .{rowid})).?;
+                    const num_episodes = (try dbRow(dvui.currentWindow().arena(), "SELECT count(*) FROM episode WHERE podcast_id = ?", u32, .{rowid})).?;
 
                     const id_mutex = dvui.dialogAdd(null, @src(), 0, deleteDialogDisplay);
                     const id = id_mutex.id;
                     dvui.dataSet(null, id, "_modal", true);
                     dvui.dataSetSlice(null, id, "_title", @as([]const u8, "Delete Podcast?"));
-                    dvui.dataSetSlice(null, id, "_message", try std.fmt.allocPrint(g_arena, "Delete podcast \"{s}\" and all {d} episodes?", .{ title, num_episodes }));
+                    dvui.dataSetSlice(null, id, "_message", try std.fmt.allocPrint(dvui.currentWindow().arena(), "Delete podcast \"{s}\" and all {d} episodes?", .{ title, num_episodes }));
                     dvui.dataSetSlice(null, id, "_ok_label", @as([]const u8, "Delete"));
                     dvui.dataSetSlice(null, id, "_cancel_label", @as([]const u8, "Cancel"));
                     dvui.dataSet(null, id, "_callafter", @as(dvui.DialogCallAfterFn, deleteDialogCallafter));
                     dvui.dataSet(null, id, "podcast_id", rowid);
-                    id_mutex.mutex.unlock();
+                    id_mutex.mutex.unlock(dvui.io);
                 }
             }
 
-            bgtask_mutex.lock();
-            defer bgtask_mutex.unlock();
+            bgtask_mutex.lockUncancelable(dvui.io);
+            defer bgtask_mutex.unlock(dvui.io);
             for (bgtasks.items) |*t| {
                 if (t.rowid == rowid) {
                     var m = margin;
@@ -833,7 +788,7 @@ fn podcastSide(paned: *dvui.PanedWidget) !void {
 
             if (dvui.button(@src(), title, .{}, .{
                 .margin = .{},
-                .corner_radius = corner,
+                //.corner_radius = corner,
                 .expand = .both,
             })) {
                 g_podcast_id_on_right = rowid;
@@ -866,7 +821,7 @@ fn episodeSide(paned: *dvui.PanedWidget) !void {
     }
 
     if (g_db) |*db| {
-        const num_episodes = try dbRow(g_arena, "SELECT count(*) FROM episode WHERE podcast_id = ?", usize, .{g_podcast_id_on_right}) orelse 0;
+        const num_episodes = try dbRow(dvui.currentWindow().arena(), "SELECT count(*) FROM episode WHERE podcast_id = ?", usize, .{g_podcast_id_on_right}) orelse 0;
         const height: f32 = 120;
 
         const tmpId = dvui.parentGet().extendId(@src(), 0);
@@ -890,26 +845,25 @@ fn episodeSide(paned: *dvui.PanedWidget) !void {
         var cursor: f32 = 0;
 
         var iter = try stmt.iterator(Episode, .{g_podcast_id_on_right});
-        while (try iter.nextAlloc(g_arena, .{})) |episode| {
+        while (try iter.nextAlloc(dvui.currentWindow().arena(), .{})) |episode| {
             defer cursor += height;
             const r = dvui.Rect{ .x = 0, .y = cursor, .w = 0, .h = height };
             if (visibleRect.intersect(r).h > 0) {
-                var tl = dvui.TextLayoutWidget.init(@src(), .{}, .{ .id_extra = episode.rowid, .expand = .horizontal, .rect = r });
-                tl.install(.{});
+                var tl = dvui.textLayout(@src(), .{}, .{ .id_extra = episode.rowid, .expand = .horizontal, .rect = r });
                 defer tl.deinit();
 
                 var cbox = dvui.box(@src(), .{}, .{ .gravity_x = 1.0 });
 
-                const filename = try std.fmt.allocPrint(g_arena, "episode_{d}.aud", .{episode.rowid});
-                const file = std.fs.cwd().openFile(filename, .{}) catch null;
+                const filename = try std.fmt.allocPrint(dvui.currentWindow().arena(), "episode_{d}.aud", .{episode.rowid});
+                const file = std.Io.Dir.cwd().openFile(dvui.io, filename, .{}) catch null;
 
                 if (dvui.buttonIcon(@src(), "play", dvui.entypo.controller_play, .{}, .{}, .{ .padding = dvui.Rect.all(6), .min_size_content = .{ .h = 18 } })) {
                     if (file == null) {
                         // TODO: make the play button disabled, and if you click it, it puts this out as a toast
-                        dvui.dialog(@src(), .{}, .{ .title = "Error", .message = try std.fmt.allocPrint(g_arena, "Must download first", .{}) });
+                        dvui.dialog(@src(), .{}, .{ .title = "Error", .message = try std.fmt.allocPrint(dvui.currentWindow().arena(), "Must download first", .{}) });
                     } else {
-                        _ = try dbRow(g_arena, "UPDATE player SET episode_id=?", u8, .{episode.rowid});
-                        audio_mutex.lock();
+                        _ = try dbRow(dvui.currentWindow().arena(), "UPDATE player SET episode_id=?", u8, .{episode.rowid});
+                        audio_mutex.lockUncancelable(dvui.io);
                         stream_new = true;
                         stream_seek_time = episode.position;
                         buffer.discard(buffer.readableLength());
@@ -918,23 +872,23 @@ fn episodeSide(paned: *dvui.PanedWidget) !void {
                         if (!playing) {
                             play();
                         }
-                        audio_mutex.unlock();
-                        audio_condition.signal();
+                        audio_mutex.unlock(dvui.io);
+                        audio_condition.signal(dvui.io);
                     }
                 }
 
                 if (file) |f| {
-                    f.close();
+                    f.close(dvui.io);
 
                     if (dvui.buttonIcon(@src(), "delete", dvui.entypo.trash, .{}, .{}, .{ .padding = dvui.Rect.all(6), .min_size_content = .{ .h = 18 } })) {
-                        std.fs.cwd().deleteFile(filename) catch |err| {
+                        std.Io.Dir.cwd().deleteFile(dvui.io, filename) catch |err| {
                             // TODO: make this a toast
-                            dvui.dialog(@src(), .{}, .{ .title = "Delete Error", .message = try std.fmt.allocPrint(g_arena, "error {any}\ntrying to delete file:\n{s}", .{ err, filename }) });
+                            dvui.dialog(@src(), .{}, .{ .title = "Delete Error", .message = try std.fmt.allocPrint(dvui.currentWindow().arena(), "error {any}\ntrying to delete file:\n{s}", .{ err, filename }) });
                         };
                     }
                 } else {
-                    bgtask_mutex.lock();
-                    defer bgtask_mutex.unlock();
+                    bgtask_mutex.lockUncancelable(dvui.io);
+                    defer bgtask_mutex.unlock(dvui.io);
                     for (bgtasks.items) |*t| {
                         if (t.rowid == episode.rowid) {
                             // show progress, make download button into cancel button
@@ -946,7 +900,7 @@ fn episodeSide(paned: *dvui.PanedWidget) !void {
                     } else {
                         if (dvui.buttonIcon(@src(), "download", dvui.entypo.download, .{}, .{}, .{ .padding = dvui.Rect.all(6), .min_size_content = .{ .h = 18 } })) {
                             try bgtasks.append(.{ .kind = .download_episode, .rowid = @as(u32, @intCast(episode.rowid)) });
-                            bgtask_condition.signal();
+                            bgtask_condition.signal(dvui.io);
                         }
                     }
                 }
@@ -960,23 +914,23 @@ fn episodeSide(paned: *dvui.PanedWidget) !void {
                 const year_day = epoch_day.calculateYearDay();
                 const month_day = year_day.calculateMonthDay();
 
-                dvui.label(@src(), "{d}/{d}/{d}", .{ year_day.year % 1000, month_day.month.numeric(), month_day.day_index }, .{ .font_style = .caption_heading, .padding = .{} });
+                dvui.label(@src(), "{d}/{d}/{d}", .{ year_day.year % 1000, month_day.month.numeric(), month_day.day_index }, .{ .font = dvui.Font.theme(.body).larger(-2), .padding = .{} });
 
                 const hrs = @floor(episode.duration / 60.0 / 60.0);
                 const mins = @floor((episode.duration - (hrs * 60.0 * 60.0)) / 60.0);
                 const secs = @floor(episode.duration - (hrs * 60.0 * 60.0) - (mins * 60.0));
-                dvui.label(@src(), "{d:0>2}:{d:0>2}:{d:0>2}", .{ hrs, mins, secs }, .{ .font_style = .caption_heading, .padding = .{} });
+                dvui.label(@src(), "{d:0>2}:{d:0>2}:{d:0>2}", .{ hrs, mins, secs }, .{ .font = dvui.Font.theme(.body).larger(-2), .padding = .{} });
 
                 tbox.deinit();
 
                 tl.processEvents();
 
-                tl.format("{s}", .{episode.title}, .{ .font = dvui.themeGet().font_heading.resize(15) });
-                tl.addText("\n\n", .{ .font = dvui.themeGet().font_body.resize(8) });
+                tl.format("{s}", .{episode.title}, .{ .font = dvui.Font.theme(.title) });
+                tl.addText("\n\n", .{});
 
                 //const lorem = "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum.";
                 //try tl.addText(lorem, .{});
-                tl.addText(episode.description, .{ .font = dvui.themeGet().font_body.resize(14) });
+                tl.addText(episode.description, .{ .font = dvui.Font.theme(.body) });
             }
         }
     }
@@ -988,23 +942,23 @@ fn player() !void {
 
     var episode = Episode{ .rowid = 0, .podcast_id = 0, .title = "Episode Title", .description = "", .enclosure_url = "", .position = 0, .duration = 1, .pubDate = 0 };
 
-    const episode_id = try dbRow(g_arena, "SELECT episode_id FROM player", i32, .{});
+    const episode_id = try dbRow(dvui.currentWindow().arena(), "SELECT episode_id FROM player", i32, .{});
     if (episode_id) |id| {
-        episode = try dbRow(g_arena, Episode.query_one, Episode, .{id}) orelse episode;
+        episode = try dbRow(dvui.currentWindow().arena(), Episode.query_one, Episode, .{id}) orelse episode;
     }
 
     dvui.label(@src(), "{s}", .{episode.title}, .{
         .expand = .horizontal,
         .margin = dvui.Rect{ .x = 8, .y = 4, .w = 8, .h = 4 },
-        .font_style = .heading,
+        .font = .theme(.heading),
     });
 
-    audio_mutex.lock();
-    defer audio_mutex.unlock();
+    audio_mutex.lockUncancelable(dvui.io);
+    defer audio_mutex.unlock(dvui.io);
 
     if (current_time > episode.duration) {
         //std.debug.print("updating episode {d} duration to {d}\n", .{ episode.rowid, current_time });
-        _ = dbRow(g_arena, "UPDATE episode SET duration=? WHERE rowid=?", i32, .{ current_time, episode.rowid }) catch {};
+        _ = dbRow(dvui.currentWindow().arena(), "UPDATE episode SET duration=? WHERE rowid=?", i32, .{ current_time, episode.rowid }) catch {};
     }
 
     var percent: f32 = @floatCast(current_time / episode.duration);
@@ -1013,7 +967,7 @@ fn player() !void {
         buffer.discard(buffer.readableLength());
         buffer_last_time = stream_seek_time.?;
         current_time = stream_seek_time.?;
-        audio_condition.signal();
+        audio_condition.signal(dvui.io);
     }
 
     {
@@ -1040,7 +994,7 @@ fn player() !void {
 
             var speed: f32 = 1.0;
             if (episode_id) |_| {
-                speed = try dbRow(g_arena, "SELECT speed FROM podcast WHERE rowid = ?", f32, .{episode.podcast_id}) orelse 1.0;
+                speed = try dbRow(dvui.currentWindow().arena(), "SELECT speed FROM podcast WHERE rowid = ?", f32, .{episode.podcast_id}) orelse 1.0;
                 if (speed == 0) speed = 1.0;
                 speed = @min(2.0, @max(0.5, speed));
             }
@@ -1050,7 +1004,7 @@ fn player() !void {
             if (dvui.buttonIcon(@src(), "speed down", dvui.entypo.minus, .{}, .{}, .{ .min_size_content = .{ .h = 18 } })) {
                 speed -= 0.1;
                 speed = @max(0.5, speed);
-                _ = dbRow(g_arena, "UPDATE podcast SET speed=? WHERE rowid=?", i32, .{ speed, episode.podcast_id }) catch {};
+                _ = dbRow(dvui.currentWindow().arena(), "UPDATE podcast SET speed=? WHERE rowid=?", i32, .{ speed, episode.podcast_id }) catch {};
             }
 
             const entries = [_][]const u8{
@@ -1073,15 +1027,15 @@ fn player() !void {
             };
             var choice: usize = @intFromFloat(@round((speed - 0.5) / 0.1));
 
-            if (dvui.dropdown(@src(), &entries, &choice, .{ .expand = .vertical, .min_size_content = .{ .w = 50 } })) {
+            if (dvui.dropdown(@src(), &entries, .{ .choice = &choice }, .{}, .{ .expand = .vertical, .min_size_content = .{ .w = 50 } })) {
                 speed = 0.5 + 0.1 * @as(f32, @floatFromInt(choice));
-                _ = dbRow(g_arena, "UPDATE podcast SET speed=? WHERE rowid=?", i32, .{ speed, episode.podcast_id }) catch {};
+                _ = dbRow(dvui.currentWindow().arena(), "UPDATE podcast SET speed=? WHERE rowid=?", i32, .{ speed, episode.podcast_id }) catch {};
             }
 
             if (dvui.buttonIcon(@src(), "speed up", dvui.entypo.plus, .{}, .{}, .{ .min_size_content = .{ .h = 18 } })) {
                 speed += 0.1;
                 speed = @min(2.0, speed);
-                _ = dbRow(g_arena, "UPDATE podcast SET speed=? WHERE rowid=?", i32, .{ speed, episode.podcast_id }) catch {};
+                _ = dbRow(dvui.currentWindow().arena(), "UPDATE podcast SET speed=? WHERE rowid=?", i32, .{ speed, episode.podcast_id }) catch {};
             }
 
             _ = dvui.spacer(@src(), .{ .expand = .horizontal });
@@ -1093,7 +1047,7 @@ fn player() !void {
                 buffer.discard(buffer.readableLength());
                 buffer_last_time = stream_seek_time.?;
                 current_time = stream_seek_time.?;
-                audio_condition.signal();
+                audio_condition.signal(dvui.io);
             }
         }
 
@@ -1118,7 +1072,7 @@ fn player() !void {
         buffer.discard(buffer.readableLength());
         buffer_last_time = stream_seek_time.?;
         current_time = stream_seek_time.?;
-        audio_condition.signal();
+        audio_condition.signal(dvui.io);
     }
 
     if (dvui.buttonIcon(@src(), if (playing) "pause" else "play", if (playing) dvui.entypo.controller_pause else dvui.entypo.controller_play, .{}, .{}, oo2)) {
@@ -1137,12 +1091,12 @@ fn player() !void {
         buffer.discard(buffer.readableLength());
         buffer_last_time = stream_seek_time.?;
         current_time = stream_seek_time.?;
-        audio_condition.signal();
+        audio_condition.signal(dvui.io);
     }
 
     if (episode.position != current_time) {
         //std.debug.print("updating episode {d} position to {d}\n", .{ episode.rowid, current_time });
-        _ = dbRow(g_arena, "UPDATE episode SET position=? WHERE rowid=?", i32, .{ current_time, episode.rowid }) catch {};
+        _ = dbRow(dvui.currentWindow().arena(), "UPDATE episode SET position=? WHERE rowid=?", i32, .{ current_time, episode.rowid }) catch {};
     }
 
     if (playing) {
@@ -1158,8 +1112,8 @@ fn player() !void {
 }
 
 // all of these variables are protected by audio_mutex
-var audio_mutex = std.Thread.Mutex{};
-var audio_condition = std.Thread.Condition{};
+var audio_mutex: std.Io.Mutex = .init;
+var audio_condition: std.Io.Condition = .init;
 var audio_device: *Backend.c.SDL_AudioStream = undefined;
 var audio_spec: Backend.c.SDL_AudioSpec = undefined;
 var playing = false;
@@ -1182,12 +1136,12 @@ fn play() void {
     }
 
     playing = true;
-    audio_condition.signal();
+    audio_condition.signal(dvui.io);
 
     // see comment above audio_callback
-    audio_mutex.unlock();
+    audio_mutex.unlock(dvui.io);
     _ = Backend.c.SDL_ResumeAudioStreamDevice(audio_device);
-    audio_mutex.lock();
+    audio_mutex.lockUncancelable(dvui.io);
 }
 
 // must hold audio_mutex when calling this
@@ -1200,9 +1154,9 @@ fn pause() void {
     playing = false;
 
     // see comment above audio_callback
-    audio_mutex.unlock();
+    audio_mutex.unlock(dvui.io);
     _ = Backend.c.SDL_PauseAudioStreamDevice(audio_device);
-    audio_mutex.lock();
+    audio_mutex.lockUncancelable(dvui.io);
 }
 
 //var sine_phase: usize = 0;
@@ -1217,8 +1171,8 @@ export fn audio_callback(user_data: ?*anyopaque, stream: ?*Backend.c.SDL_AudioSt
     const len: usize = @intCast(additional);
     var i: usize = 0;
 
-    audio_mutex.lock();
-    defer audio_mutex.unlock();
+    audio_mutex.lockUncancelable(dvui.io);
+    defer audio_mutex.unlock(dvui.io);
 
     while (i < len and buffer.readableLength() > 0) {
         const size = @min(len - i, buffer.readableSlice().len);
@@ -1253,7 +1207,7 @@ export fn audio_callback(user_data: ?*anyopaque, stream: ?*Backend.c.SDL_AudioSt
 
         if (!buffer_eof and buffer.readableLength() < buffer.writableLength()) {
             // buffer is less than half full
-            audio_condition.signal();
+            audio_condition.signal(dvui.io);
         }
     }
 
@@ -1271,7 +1225,7 @@ export fn audio_callback(user_data: ?*anyopaque, stream: ?*Backend.c.SDL_AudioSt
             pause();
 
             // refresh dvui
-            dvui.refresh(&g_win, @src(), null);
+            dvui.refresh(g_win, @src(), null);
         }
     }
 }
@@ -1285,19 +1239,19 @@ fn playback_thread() !void {
 
     stream: while (true) {
         // wait to play
-        audio_mutex.lock();
+        audio_mutex.lockUncancelable(dvui.io);
         while (!playing) {
-            audio_condition.wait(&audio_mutex);
+            audio_condition.waitUncancelable(dvui.io, &audio_mutex);
         }
-        audio_mutex.unlock();
+        audio_mutex.unlock(dvui.io);
         stream_new = false;
         //std.debug.print("playback starting\n", .{});
 
         const rowid = try dbRow(arena, "SELECT episode_id FROM player", i32, .{}) orelse 0;
         if (rowid == 0) {
-            audio_mutex.lock();
+            audio_mutex.lockUncancelable(dvui.io);
             pause();
-            audio_mutex.unlock();
+            audio_mutex.unlock(dvui.io);
             continue :stream;
         }
 
@@ -1344,14 +1298,14 @@ fn playback_thread() !void {
             return;
         }
 
-        audio_mutex.lock();
+        audio_mutex.lockUncancelable(dvui.io);
         stream_timebase = @as(f64, @floatFromInt(avstream.*.time_base.num)) / @as(f64, @floatFromInt(avstream.*.time_base.den));
         //std.debug.print("timebase {d}\n", .{stream_timebase});
         var duration: ?f64 = null;
         if (avstream.*.duration != c.AV_NOPTS_VALUE) {
             duration = @as(f64, @floatFromInt(avstream.*.duration)) * stream_timebase;
         }
-        audio_mutex.unlock();
+        audio_mutex.unlock(dvui.io);
 
         if (duration) |d| {
             //std.debug.print("av duration: {d}\n", .{d});
@@ -1396,11 +1350,11 @@ fn playback_thread() !void {
                 }
             }
 
-            audio_mutex.lock();
+            audio_mutex.lockUncancelable(dvui.io);
             while (!playing) {
-                audio_condition.wait(&audio_mutex);
+                audio_condition.waitUncancelable(dvui.io, &audio_mutex);
             }
-            audio_mutex.unlock();
+            audio_mutex.unlock(dvui.io);
             //std.debug.print("seek starting\n", .{});
 
             if (stream_seek_time) |st| {
@@ -1448,13 +1402,13 @@ fn playback_thread() !void {
                 if (ret == c.AVERROR_EOF) {
                     std.debug.print("receive_frame eof\n", .{});
 
-                    audio_mutex.lock();
-                    defer audio_mutex.unlock();
+                    audio_mutex.lockUncancelable(dvui.io);
+                    defer audio_mutex.unlock(dvui.io);
                     // signal audio_callback to pause when it runs out of samples
                     buffer_eof = true;
 
                     while (true) {
-                        audio_condition.wait(&audio_mutex);
+                        audio_condition.waitUncancelable(dvui.io, &audio_mutex);
 
                         if (stream_new) {
                             continue :stream;
@@ -1478,7 +1432,7 @@ fn playback_thread() !void {
 
                     var ch_layout: [64]u8 = undefined;
                     _ = c.av_channel_layout_describe(&avctx.ch_layout, &ch_layout, ch_layout.len);
-                    const asrc_args = try std.fmt.bufPrintZ(&buf, "sample_rate={d}:sample_fmt={s}:time_base=1/{d}:channel_layout={s}", .{ frame.sample_rate, c.av_get_sample_fmt_name(frame.*.format), frame.sample_rate, ch_layout });
+                    const asrc_args = try std.fmt.bufPrintSentinel(&buf, "sample_rate={d}:sample_fmt={s}:time_base=1/{d}:channel_layout={s}", .{ frame.sample_rate, c.av_get_sample_fmt_name(frame.*.format), frame.sample_rate, ch_layout }, 0);
 
                     err = c.avfilter_graph_create_filter(&graph_src, c.avfilter_get_by_name("abuffer"), "in", asrc_args, null, graph);
                     if (err != 0) {
@@ -1506,9 +1460,9 @@ fn playback_thread() !void {
                     inputs.?.pad_idx = 0;
                     inputs.?.next = null;
 
-                    audio_mutex.lock();
+                    audio_mutex.lockUncancelable(dvui.io);
                     const filtergraph = try std.fmt.bufPrintZ(&buf, "aresample={d},aformat=sample_fmts={s}:channel_layouts={s},atempo={d}", .{ audio_spec.freq, spec_str, channel_str, current_speed });
-                    audio_mutex.unlock();
+                    audio_mutex.unlock(dvui.io);
                     std.debug.print("filtergraph {s}\n", .{filtergraph});
 
                     err = c.avfilter_graph_parse_ptr(graph, filtergraph, &inputs, &outputs, null);
@@ -1559,11 +1513,11 @@ fn playback_thread() !void {
 
                     const data_size: usize = @intCast(outframe.nb_samples * 2 * 2); // 2 bytes per sample per channel
 
-                    audio_mutex.lock();
-                    defer audio_mutex.unlock();
+                    audio_mutex.lockUncancelable(dvui.io);
+                    defer audio_mutex.unlock(dvui.io);
 
                     while (buffer.writableLength() < data_size) {
-                        audio_condition.wait(&audio_mutex);
+                        audio_condition.waitUncancelable(dvui.io, &audio_mutex);
                     }
 
                     if (stream_new) {
@@ -1593,18 +1547,18 @@ fn bg_thread() !void {
         defer arena_allocator.deinit();
         const arena = arena_allocator.allocator();
 
-        bgtask_mutex.lock();
+        bgtask_mutex.lockUncancelable(dvui.io);
         while (bgtasks.items.len == 0) {
-            bgtask_condition.wait(&bgtask_mutex);
+            bgtask_condition.waitUncancelable(dvui.io, &bgtask_mutex);
         }
         const t = bgtasks.items[0];
         if (t.cancel) {
             std.debug.print("bg cancelled before start {}\n", .{t});
             _ = bgtasks.orderedRemove(0);
-            bgtask_mutex.unlock();
+            bgtask_mutex.unlock(dvui.io);
             continue;
         }
-        bgtask_mutex.unlock();
+        bgtask_mutex.unlock(dvui.io);
 
         std.debug.print("bg starting {}\n", .{t});
 
@@ -1646,7 +1600,7 @@ fn bg_thread() !void {
                     var fifo = std.io.Writer.Allocating.init(arena);
                     try tryCurl(c.curl_easy_setopt(easy, c.CURLOPT_WRITEDATA, &fifo));
                     tryCurl(c.curl_easy_perform(easy)) catch |err| {
-                        dvui.dialog(@src(), .{}, .{ .window = &g_win, .title = "Network Error", .message = try std.fmt.allocPrint(arena, "curl error {any}\ntrying to fetch url:\n{s}", .{ err, urlZ }) });
+                        dvui.dialog(@src(), .{}, .{ .window = g_win, .title = "Network Error", .message = try std.fmt.allocPrint(arena, "curl error {any}\ntrying to fetch url:\n{s}", .{ err, urlZ }) });
                     };
                     var code: isize = 0;
                     try tryCurl(c.curl_easy_getinfo(easy, c.CURLINFO_RESPONSE_CODE, &code));
@@ -1659,7 +1613,7 @@ fn bg_thread() !void {
 
                     const filename = try std.fmt.allocPrint(arena, "episode_{d}.aud", .{t.rowid});
                     const file = std.fs.cwd().createFile(filename, .{}) catch |err| {
-                        dvui.dialog(@src(), .{}, .{ .window = &g_win, .title = "File Error", .message = try std.fmt.allocPrint(arena, "error {any}\ntrying to write to file:\n{s}", .{ err, filename }) });
+                        dvui.dialog(@src(), .{}, .{ .window = g_win, .title = "File Error", .message = try std.fmt.allocPrint(arena, "error {any}\ntrying to write to file:\n{s}", .{ err, filename }) });
                         break;
                     };
 
@@ -1670,17 +1624,17 @@ fn bg_thread() !void {
             },
         }
 
-        bgtask_mutex.lock();
+        bgtask_mutex.lockUncancelable(dvui.io);
         if (t.cancel) {
             std.debug.print("bg cancel {}\n", .{t});
         } else {
             std.debug.print("bg done {}\n", .{t});
         }
         _ = bgtasks.orderedRemove(0);
-        bgtask_mutex.unlock();
+        bgtask_mutex.unlock(dvui.io);
 
         // refresh gui
-        dvui.refresh(&g_win, @src(), null);
+        dvui.refresh(g_win, @src(), null);
     }
 }
 

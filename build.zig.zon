@@ -8,23 +8,27 @@
             //.url = "https://github.com/david-vanderson/gui/archive/a605fc7eb4e92f76fd6d7cf7143d7a4137330bde.tar.gz",
             //.hash = "dvui-0.4.0-dev-AQFJmcB91gAGVRax3uauPaa1Ub0YQNYXz_qFVYDMJ_uO",
         },
+        .translate_c = .{
+            .url = "git+https://codeberg.org/ziglang/translate-c?ref=zig-0.17.x#02ff0c523fb92a38939b04d0145c4a9602a74d56",
+            .hash = "translate_c-2.0.0-Q_BUWltOBwBYABF84EUL208pIFeUIwbBs29FmVBaafN5",
+        },
         .ffmpeg = .{
             .path = "../ffmpeg",
-            //.url = "git+https://github.com/allyourcodebase/ffmpeg?ref=main#7aef8a66ade3af7c29aa36f19932c0625ff0b751",
-            //.hash = "ffmpeg-7.0.1-7-zT7QA9p7CAQaSm6Kai-D5TAmr8nq48YI-gyTUhrDFbDK",
+            //.url = "git+https://github.com/allyourcodebase/ffmpeg?ref=main#115295bda8cc25b2f468c0aa674891af706ab437",
+            //.hash = "ffmpeg-8.1.1-6-zT7QA6DlUQQylPHt_7XeseL7QHuOZ5bWgxovMUNNtMG8",
         },
         .libxml2 = .{
-            .url = "git+https://github.com/david-vanderson/libxml2?ref=master#3792368fc0c28b04fab4b148d390e43cee9424e4",
-            .hash = "libxml2-2.10.0-dev-rNUYqjDGoAHdHdtN1kuZbmtFAcgW_X_u50VbFNr0Vmjo",
+            .url = "git+https://github.com/allyourcodebase/libxml2?ref=master#5df5e2832f9427aa3e587247fc9b1891549e8022",
+            .hash = "libxml2-2.15.4-qHdjhpxMAADyJXDdys1_4kXOxUgriHp-tJT4jofPuYa-",
         },
         .sqlite = .{
-            .url = "git+https://github.com/vrischmann/zig-sqlite?ref=master#0b75ba276d34de3141ec1697e3ef7c836d7b38e7",
-            .hash = "sqlite-3.48.0-F2R_a8eODgD9X8XjvWlZ1K7C-tDuHae4FuShM2N-yIT2",
+            .url = "git+https://github.com/vrischmann/zig-sqlite?ref=master#1eba1e490629897e71dc3a23aad6fe9a319e0c82",
+            .hash = "sqlite-3.48.0-F2R_azOoDgB4eu7BHE5c8WtBnKufFQnhD1xqD5TgTxg4",
         },
-        .libcurl = .{
-            .url = "git+https://github.com/david-vanderson/curl?ref=master#b1cf907c45cb199f3734d74090a7d13a9413cfd3",
-            .hash = "libcurl-7.88.1-crG7aa-HBwFV-7weYELf3M_h5r5Uje2rA53BLN9i6PEJ",
-        },
+        //.libcurl = .{
+        //    .url = "git+https://github.com/david-vanderson/curl?ref=master#b1cf907c45cb199f3734d74090a7d13a9413cfd3",
+        //    .hash = "libcurl-7.88.1-crG7aa-HBwFV-7weYELf3M_h5r5Uje2rA53BLN9i6PEJ",
+        //},
     },
     .paths = .{""},
 }
