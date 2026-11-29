@@ -65,14 +65,18 @@ pub fn appInit(win: *dvui.Window) !void {
         return error.BackendError;
     }
 
+    // On my phone we need this otherwise the audio buffer is very tiny and hard to fill reliably
+    _ = Backend.c.SDL_SetHint(Backend.c.SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "4096");
+
     audio_device = Backend.c.SDL_OpenAudioDeviceStream(Backend.c.SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, null, audio_callback, null) orelse {
         std.debug.print("SDL_OpenAudioDevice error: {s}\n", .{Backend.c.SDL_GetError()});
         return error.BackendError;
     };
 
-    _ = Backend.c.SDL_GetAudioStreamFormat(audio_device, null, &audio_spec);
+    var sample_frames: c_int = undefined;
+    _ = Backend.c.SDL_GetAudioDeviceFormat(Backend.c.SDL_GetAudioStreamDevice(audio_device), &audio_spec, &sample_frames);
 
-    std.debug.print("audio spec: {}\n", .{audio_spec});
+    std.debug.print("audio spec: {} samples {d}\n", .{ audio_spec, sample_frames });
 
     channel_str = switch (audio_spec.channels) {
         1 => "mono",
@@ -961,19 +965,27 @@ fn player() !void {
     });
 
     audio_mutex.lockUncancelable(dvui.io);
-    defer audio_mutex.unlock(dvui.io);
+    var curtime = current_time;
+    const curspeed = current_speed;
+    var curplaying = playing;
+    audio_mutex.unlock(dvui.io);
 
-    if (current_time > episode.duration) {
-        //std.debug.print("updating episode {d} duration to {d}\n", .{ episode.rowid, current_time });
-        _ = dbRow(dvui.currentWindow().arena(), "UPDATE episode SET duration=? WHERE rowid=?", i32, .{ current_time, episode.rowid }) catch {};
+    if (curtime > episode.duration) {
+        //std.debug.print("updating episode {d} duration to {d}\n", .{ episode.rowid, curtime });
+        _ = dbRow(dvui.currentWindow().arena(), "UPDATE episode SET duration=? WHERE rowid=?", i32, .{ curtime, episode.rowid }) catch {};
     }
 
-    var percent: f32 = @floatCast(current_time / episode.duration);
+    var percent: f32 = @floatCast(curtime / episode.duration);
     if (dvui.slider(@src(), .{ .fraction = &percent }, .{ .expand = .horizontal })) {
+        audio_mutex.lockUncancelable(dvui.io);
+        defer audio_mutex.unlock(dvui.io);
+
         stream_seek_time = percent * episode.duration;
         buffer.discard(buffer.readableLength());
         buffer_last_time = stream_seek_time.?;
         current_time = stream_seek_time.?;
+        curtime = current_time;
+
         audio_condition.signal(dvui.io);
     }
 
@@ -983,10 +995,10 @@ fn player() !void {
 
         const time_max_size = dvui.themeGet().font_body.textSize("0:00:00");
 
-        //std.debug.print("current_time {d}\n", .{current_time});
-        const hrs = @floor(current_time / 60.0 / 60.0);
-        const mins = @floor((current_time - (hrs * 60.0 * 60.0)) / 60.0);
-        const secs = @floor(current_time - (hrs * 60.0 * 60.0) - (mins * 60.0));
+        //std.debug.print("curtime {d}\n", .{curtime});
+        const hrs = @floor(curtime / 60.0 / 60.0);
+        const mins = @floor((curtime - (hrs * 60.0 * 60.0)) / 60.0);
+        const secs = @floor(curtime - (hrs * 60.0 * 60.0) - (mins * 60.0));
         if (hrs > 0) {
             dvui.label(@src(), "{d}:{d:0>2}:{d:0>2}", .{ hrs, mins, secs }, .{ .min_size_content = time_max_size });
         } else {
@@ -1044,18 +1056,23 @@ fn player() !void {
 
             _ = dvui.spacer(@src(), .{ .expand = .horizontal });
 
-            if (current_speed != speed) {
+            if (curspeed != speed) {
+                audio_mutex.lockUncancelable(dvui.io);
+                defer audio_mutex.unlock(dvui.io);
+
                 current_speed = speed;
                 //std.debug.print("setting speed {d}\n", .{current_speed});
                 stream_seek_time = @max(0.0, current_time - 1.0);
                 buffer.discard(buffer.readableLength());
                 buffer_last_time = stream_seek_time.?;
                 current_time = stream_seek_time.?;
+                curtime = current_time;
+
                 audio_condition.signal(dvui.io);
             }
         }
 
-        const time_left = @max(0, episode.duration - current_time);
+        const time_left = @max(0, episode.duration - curtime);
         const hrs_left = @floor(time_left / 60.0 / 60.0);
         const mins_left = @floor((time_left - (hrs_left * 60.0 * 60.0)) / 60.0);
         const secs_left = @floor(time_left - (hrs_left * 60.0 * 60.0) - (mins_left * 60.0));
@@ -1072,22 +1089,35 @@ fn player() !void {
     const oo2 = dvui.Options{ .expand = .both, .gravity_y = 0.5, .min_size_content = .{ .h = 20 } };
 
     if (dvui.buttonIcon(@src(), "back", dvui.entypo.controller_fast_backward, .{}, .{}, oo2)) {
+        audio_mutex.lockUncancelable(dvui.io);
+        defer audio_mutex.unlock(dvui.io);
+
         stream_seek_time = @max(0.0, current_time - 5.0);
         buffer.discard(buffer.readableLength());
         buffer_last_time = stream_seek_time.?;
         current_time = stream_seek_time.?;
+        curtime = current_time;
+
         audio_condition.signal(dvui.io);
     }
 
-    if (dvui.buttonIcon(@src(), if (playing) "pause" else "play", if (playing) dvui.entypo.controller_pause else dvui.entypo.controller_play, .{}, .{}, oo2)) {
+    if (dvui.buttonIcon(@src(), if (curplaying) "pause" else "play", if (curplaying) dvui.entypo.controller_pause else dvui.entypo.controller_play, .{}, .{}, oo2)) {
+        audio_mutex.lockUncancelable(dvui.io);
+        defer audio_mutex.unlock(dvui.io);
+
         if (playing) {
             pause();
         } else {
             play();
         }
+
+        curplaying = playing;
     }
 
     if (dvui.buttonIcon(@src(), "forward", dvui.entypo.controller_fast_forward, .{}, .{}, oo2)) {
+        audio_mutex.lockUncancelable(dvui.io);
+        defer audio_mutex.unlock(dvui.io);
+
         stream_seek_time = current_time + 5.0;
         if (!playing) {
             stream_seek_time = @min(stream_seek_time.?, episode.duration);
@@ -1095,15 +1125,17 @@ fn player() !void {
         buffer.discard(buffer.readableLength());
         buffer_last_time = stream_seek_time.?;
         current_time = stream_seek_time.?;
+        curtime = current_time;
+
         audio_condition.signal(dvui.io);
     }
 
-    if (episode.position != current_time) {
-        //std.debug.print("updating episode {d} position to {d}\n", .{ episode.rowid, current_time });
-        _ = dbRow(dvui.currentWindow().arena(), "UPDATE episode SET position=? WHERE rowid=?", i32, .{ current_time, episode.rowid }) catch {};
+    if (episode.position != curtime) {
+        //std.debug.print("updating episode {d} position to {d}\n", .{ episode.rowid, curtime });
+        _ = dbRow(dvui.currentWindow().arena(), "UPDATE episode SET position=? WHERE rowid=?", i32, .{ curtime, episode.rowid }) catch {};
     }
 
-    if (playing) {
+    if (curplaying) {
         const timerId = dvui.parentGet().extendId(@src(), 0);
         const millis = @divFloor(dvui.frameTimeNS(), 1_000_000);
         const left: i32 = @intCast(@rem(millis, 1000));
@@ -1178,34 +1210,30 @@ export fn audio_callback(user_data: ?*anyopaque, stream: ?*Backend.c.SDL_AudioSt
     audio_mutex.lockUncancelable(dvui.io);
     defer audio_mutex.unlock(dvui.io);
 
+    //{
+    //    const size = @min(len, buffer.readableSlice().len);
+    //    std.debug.print("callback {d} {d}\n", .{ len, buffer.readableSlice().len });
+    //    const endian = @import("builtin").cpu.arch.endian();
+
+    //    var buf = g_win.gpa.alloc(u8, size) catch unreachable;
+    //    defer g_win.gpa.free(buf);
+
+    //    for (0..size / 4) |ii| {
+    //        const fval: f32 = 10000.0 * @sin(2.0 * std.math.pi * @as(f32, @floatFromInt(sine_phase + ii)) * 440 / @as(f32, @floatFromInt(audio_spec.freq)));
+    //        //std.debug.print("{d} ", .{fval});
+    //        const val: i16 = @intFromFloat(fval);
+    //        std.mem.writeInt(i16, buf[ii * 4 ..][0..2], val, endian);
+    //        std.mem.writeInt(i16, buf[ii * 4 + 2 ..][0..2], val, endian);
+    //    }
+    //    _ = Backend.c.SDL_PutAudioStreamData(stream.?, buf.ptr, @intCast(size));
+    //    sine_phase += size / 4;
+    //}
+
     while (i < len and buffer.readableLength() > 0) {
         const size = @min(len - i, buffer.readableSlice().len);
-        //std.debug.print("callback {d} {d}\n", .{ len, size });
-        //const endian = @import("builtin").cpu.arch.endian();
-
-        //var buf = g_arena.alloc(u8, size) catch unreachable;
-        //defer g_arena.free(buf);
-
-        //for (0..size / 4) |ii| {
-        //    const fval: f32 = 10000.0 * @sin(2.0 * std.math.pi * @as(f32, @floatFromInt(sine_phase + ii)) * 440 / @as(f32, @floatFromInt(audio_spec.freq)));
-        //    //std.debug.print("{d} ", .{fval});
-        //    const val: i16 = @intFromFloat(fval);
-        //    std.mem.writeInt(i16, buf[ii * 4 ..][0..2], val, endian);
-        //    std.mem.writeInt(i16, buf[ii * 4 + 2 ..][0..2], val, endian);
-        //}
-        //_ = Backend.c.SDL_PutAudioStreamData(stream.?, buf.ptr, @intCast(size));
-        //sine_phase += size / 4;
 
         _ = Backend.c.SDL_PutAudioStreamData(stream.?, buffer.readableSlice().ptr, @intCast(size));
         i += size;
-        //for (0..size / 2) |ii| {
-        //    const val: i16 = std.mem.readInt(i16, buffer.readableSlice(0)[ii * 2 ..][0..2], endian);
-        //    if (val > 32700 or val < -32700) {
-        //        std.debug.print("audio {d}\n", .{val});
-        //    }
-        //    //stream[i] = s;
-        //    //i += 1;
-        //}
         buffer.discard(size);
         current_time = buffer_last_time - (@as(f64, @floatFromInt(buffer.readableLength())) / @as(f64, @floatFromInt(audio_spec.freq * 2 * 2)));
 
@@ -1216,10 +1244,13 @@ export fn audio_callback(user_data: ?*anyopaque, stream: ?*Backend.c.SDL_AudioSt
     }
 
     if (i < len) {
-        //while (i < len) {
-        //stream[i] = audio_spec.silence;
-        //i += 1;
-        //}
+        //std.debug.print("inserting silence: {d}\n", .{len - i});
+        const zeros: [100]u8 = @splat(0);
+        while (i < len) {
+            const size = @min(len - i, zeros.len);
+            _ = Backend.c.SDL_PutAudioStreamData(stream.?, &zeros, @intCast(size));
+            i += size;
+        }
 
         if (buffer_eof) {
             // played all the way to the end
