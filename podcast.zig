@@ -102,9 +102,8 @@ pub fn appInit(win: *dvui.Window) !void {
 
     bgtasks = std.array_list.Managed(Task).init(gpa);
 
-    // FIXME
-    //const bgt = try std.Thread.spawn(.{}, bg_thread, .{});
-    //bgt.detach();
+    const bgt = try std.Thread.spawn(.{}, bg_thread, .{});
+    bgt.detach();
 }
 
 // Run as app is shutting down before dvui.Window.deinit()
@@ -112,6 +111,10 @@ pub fn appDeinit(_: *dvui.Window) void {
     audio_mutex.lockUncancelable(dvui.io);
     pause();
     audio_mutex.unlock(dvui.io);
+
+    bgtask_mutex.lockUncancelable(dvui.io);
+    bgtasks.clearAndFree();
+    bgtask_mutex.unlock(dvui.io);
 
     // TODO: do we need to clean up the playback_thread or the bg_thread?
 
@@ -223,119 +226,6 @@ pub fn getContent(xpathCtx: *c.xmlXPathContext, node_name: [:0]const u8, attr_na
     return null;
 }
 
-fn tryCurl(code: c.CURLcode) !void {
-    if (code != c.CURLE_OK)
-        return errorFromCurl(code);
-}
-
-fn errorFromCurl(code: c.CURLcode) !void {
-    return switch (code) {
-        c.CURLE_UNSUPPORTED_PROTOCOL => error.UnsupportedProtocol,
-        c.CURLE_FAILED_INIT => error.FailedInit,
-        c.CURLE_URL_MALFORMAT => error.UrlMalformat,
-        c.CURLE_NOT_BUILT_IN => error.NotBuiltIn,
-        c.CURLE_COULDNT_RESOLVE_PROXY => error.CouldntResolveProxy,
-        c.CURLE_COULDNT_RESOLVE_HOST => error.CouldntResolveHost,
-        c.CURLE_COULDNT_CONNECT => error.CounldntConnect,
-        c.CURLE_WEIRD_SERVER_REPLY => error.WeirdServerReply,
-        c.CURLE_REMOTE_ACCESS_DENIED => error.RemoteAccessDenied,
-        c.CURLE_FTP_ACCEPT_FAILED => error.FtpAcceptFailed,
-        c.CURLE_FTP_WEIRD_PASS_REPLY => error.FtpWeirdPassReply,
-        c.CURLE_FTP_ACCEPT_TIMEOUT => error.FtpAcceptTimeout,
-        c.CURLE_FTP_WEIRD_PASV_REPLY => error.FtpWeirdPasvReply,
-        c.CURLE_FTP_WEIRD_227_FORMAT => error.FtpWeird227Format,
-        c.CURLE_FTP_CANT_GET_HOST => error.FtpCantGetHost,
-        c.CURLE_HTTP2 => error.Http2,
-        c.CURLE_FTP_COULDNT_SET_TYPE => error.FtpCouldntSetType,
-        c.CURLE_PARTIAL_FILE => error.PartialFile,
-        c.CURLE_FTP_COULDNT_RETR_FILE => error.FtpCouldntRetrFile,
-        c.CURLE_OBSOLETE20 => error.Obsolete20,
-        c.CURLE_QUOTE_ERROR => error.QuoteError,
-        c.CURLE_HTTP_RETURNED_ERROR => error.HttpReturnedError,
-        c.CURLE_WRITE_ERROR => error.WriteError,
-        c.CURLE_OBSOLETE24 => error.Obsolete24,
-        c.CURLE_UPLOAD_FAILED => error.UploadFailed,
-        c.CURLE_READ_ERROR => error.ReadError,
-        c.CURLE_OUT_OF_MEMORY => error.OutOfMemory,
-        c.CURLE_OPERATION_TIMEDOUT => error.OperationTimeout,
-        c.CURLE_OBSOLETE29 => error.Obsolete29,
-        c.CURLE_FTP_PORT_FAILED => error.FtpPortFailed,
-        c.CURLE_FTP_COULDNT_USE_REST => error.FtpCouldntUseRest,
-        c.CURLE_OBSOLETE32 => error.Obsolete32,
-        c.CURLE_RANGE_ERROR => error.RangeError,
-        c.CURLE_HTTP_POST_ERROR => error.HttpPostError,
-        c.CURLE_SSL_CONNECT_ERROR => error.SslConnectError,
-        c.CURLE_BAD_DOWNLOAD_RESUME => error.BadDownloadResume,
-        c.CURLE_FILE_COULDNT_READ_FILE => error.FileCouldntReadFile,
-        c.CURLE_LDAP_CANNOT_BIND => error.LdapCannotBind,
-        c.CURLE_LDAP_SEARCH_FAILED => error.LdapSearchFailed,
-        c.CURLE_OBSOLETE40 => error.Obsolete40,
-        c.CURLE_FUNCTION_NOT_FOUND => error.FunctionNotFound,
-        c.CURLE_ABORTED_BY_CALLBACK => error.AbortByCallback,
-        c.CURLE_BAD_FUNCTION_ARGUMENT => error.BadFunctionArgument,
-        c.CURLE_OBSOLETE44 => error.Obsolete44,
-        c.CURLE_INTERFACE_FAILED => error.InterfaceFailed,
-        c.CURLE_OBSOLETE46 => error.Obsolete46,
-        c.CURLE_TOO_MANY_REDIRECTS => error.TooManyRedirects,
-        c.CURLE_UNKNOWN_OPTION => error.UnknownOption,
-        c.CURLE_SETOPT_OPTION_SYNTAX => error.SetoptOptionSyntax,
-        c.CURLE_OBSOLETE50 => error.Obsolete50,
-        c.CURLE_OBSOLETE51 => error.Obsolete51,
-        c.CURLE_GOT_NOTHING => error.GotNothing,
-        c.CURLE_SSL_ENGINE_NOTFOUND => error.SslEngineNotfound,
-        c.CURLE_SSL_ENGINE_SETFAILED => error.SslEngineSetfailed,
-        c.CURLE_SEND_ERROR => error.SendError,
-        c.CURLE_RECV_ERROR => error.RecvError,
-        c.CURLE_OBSOLETE57 => error.Obsolete57,
-        c.CURLE_SSL_CERTPROBLEM => error.SslCertproblem,
-        c.CURLE_SSL_CIPHER => error.SslCipher,
-        c.CURLE_PEER_FAILED_VERIFICATION => error.PeerFailedVerification,
-        c.CURLE_BAD_CONTENT_ENCODING => error.BadContentEncoding,
-        c.CURLE_LDAP_INVALID_URL => error.LdapInvalidUrl,
-        c.CURLE_FILESIZE_EXCEEDED => error.FilesizeExceeded,
-        c.CURLE_USE_SSL_FAILED => error.UseSslFailed,
-        c.CURLE_SEND_FAIL_REWIND => error.SendFailRewind,
-        c.CURLE_SSL_ENGINE_INITFAILED => error.SslEngineInitfailed,
-        c.CURLE_LOGIN_DENIED => error.LoginDenied,
-        c.CURLE_TFTP_NOTFOUND => error.TftpNotfound,
-        c.CURLE_TFTP_PERM => error.TftpPerm,
-        c.CURLE_REMOTE_DISK_FULL => error.RemoteDiskFull,
-        c.CURLE_TFTP_ILLEGAL => error.TftpIllegal,
-        c.CURLE_TFTP_UNKNOWNID => error.Tftp_Unknownid,
-        c.CURLE_REMOTE_FILE_EXISTS => error.RemoteFileExists,
-        c.CURLE_TFTP_NOSUCHUSER => error.TftpNosuchuser,
-        c.CURLE_CONV_FAILED => error.ConvFailed,
-        c.CURLE_CONV_REQD => error.ConvReqd,
-        c.CURLE_SSL_CACERT_BADFILE => error.SslCacertBadfile,
-        c.CURLE_REMOTE_FILE_NOT_FOUND => error.RemoteFileNotFound,
-        c.CURLE_SSH => error.Ssh,
-        c.CURLE_SSL_SHUTDOWN_FAILED => error.SslShutdownFailed,
-        c.CURLE_AGAIN => error.Again,
-        c.CURLE_SSL_CRL_BADFILE => error.SslCrlBadfile,
-        c.CURLE_SSL_ISSUER_ERROR => error.SslIssuerError,
-        c.CURLE_FTP_PRET_FAILED => error.FtpPretFailed,
-        c.CURLE_RTSP_CSEQ_ERROR => error.RtspCseqError,
-        c.CURLE_RTSP_SESSION_ERROR => error.RtspSessionError,
-        c.CURLE_FTP_BAD_FILE_LIST => error.FtpBadFileList,
-        c.CURLE_CHUNK_FAILED => error.ChunkFailed,
-        c.CURLE_NO_CONNECTION_AVAILABLE => error.NoConnectionAvailable,
-        c.CURLE_SSL_PINNEDPUBKEYNOTMATCH => error.SslPinnedpubkeynotmatch,
-        c.CURLE_SSL_INVALIDCERTSTATUS => error.SslInvalidcertstatus,
-        c.CURLE_HTTP2_STREAM => error.Http2Stream,
-        c.CURLE_RECURSIVE_API_CALL => error.RecursiveApiCall,
-        c.CURLE_AUTH_ERROR => error.AuthError,
-        c.CURLE_HTTP3 => error.Http3,
-        c.CURLE_QUIC_CONNECT_ERROR => error.QuicConnectError,
-        c.CURLE_PROXY => error.Proxy,
-        c.CURLE_SSL_CLIENTCERT => error.SslClientCert,
-
-        else => blk: {
-            std.debug.assert(false);
-            break :blk error.UnknownErrorCode;
-        },
-    };
-}
-
 fn bgFetchFeed(arena: std.mem.Allocator, rowid: u32, url: []const u8) !void {
     var contents: [:0]const u8 = undefined;
 
@@ -345,63 +235,40 @@ fn bgFetchFeed(arena: std.mem.Allocator, rowid: u32, url: []const u8) !void {
     const filename = try std.fmt.allocPrint(arena, "url-{d}.xml", .{url_hash});
 
     if (DEBUG) {
-        std.debug.print("  bgFetchFeed fetching {s}\n", .{filename});
+        std.debug.print("  DEBUG bgFetchFeed fetching {s}\n", .{filename});
+        std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromSeconds(2.0) }, dvui.io) catch {};
 
-        const file = std.fs.cwd().openFile(filename, .{}) catch |err| switch (err) {
-            error.FileNotFound => return,
-            else => |e| return e,
+        const filedata = std.Io.Dir.cwd().readFileAlloc(dvui.io, filename, arena, .unlimited) catch |err| {
+            switch (err) {
+                error.FileNotFound => return,
+                else => |e| return e,
+            }
         };
-        defer file.close();
 
-        contents = try file.readToEndAllocOptions(arena, 1024 * 1024 * 20, null, @alignOf(u8), 0);
+        contents = std.fmt.allocPrintSentinel(arena, "{s}", .{filedata}, 0) catch @panic("OOM");
     } else {
         std.debug.print("  bgFetchFeed fetching {s}\n", .{url});
 
-        const easy = c.curl_easy_init() orelse return error.FailedInit;
-        defer c.curl_easy_cleanup(easy);
-
-        const urlZ = try std.fmt.allocPrintSentinel(arena, "{s}", .{url}, 0);
-        try tryCurl(c.curl_easy_setopt(easy, c.CURLOPT_URL, urlZ.ptr));
-        try tryCurl(c.curl_easy_setopt(easy, c.CURLOPT_SSL_VERIFYPEER, @as(c_ulong, 0)));
-        try tryCurl(c.curl_easy_setopt(easy, c.CURLOPT_ACCEPT_ENCODING, "gzip"));
-        try tryCurl(c.curl_easy_setopt(easy, c.CURLOPT_FOLLOWLOCATION, @as(c_ulong, 1)));
-        try tryCurl(c.curl_easy_setopt(easy, c.CURLOPT_VERBOSE, @as(c_ulong, 1)));
-
-        try tryCurl(c.curl_easy_setopt(easy, c.CURLOPT_WRITEFUNCTION, struct {
-            fn writeFn(ptr: ?[*]u8, size: usize, nmemb: usize, data: ?*anyopaque) callconv(.c) usize {
-                _ = size;
-                const slice = (ptr orelse return 0)[0..nmemb];
-                const fifo: *std.io.Writer.Allocating = @ptrCast(@alignCast(data orelse return 0));
-
-                fifo.writer.writeAll(slice) catch return 0;
-                return nmemb;
-            }
-        }.writeFn));
-
-        // don't deinit the fifo, it's using arena anyway and we need the contents later
-        var fifo = std.io.Writer.Allocating.init(arena);
-        try tryCurl(c.curl_easy_setopt(easy, c.CURLOPT_WRITEDATA, &fifo));
-        tryCurl(c.curl_easy_perform(easy)) catch |err| {
-            dvui.dialog(@src(), .{}, .{ .window = g_win, .title = "Network Error", .message = try std.fmt.allocPrint(arena, "curl error {any}\ntrying to fetch url:\n{s}", .{ err, url }) });
+        var client: std.http.Client = .{
+            .allocator = arena,
+            .io = dvui.io,
         };
-        var code: isize = 0;
-        try tryCurl(c.curl_easy_getinfo(easy, c.CURLINFO_RESPONSE_CODE, &code));
-        std.debug.print("  bgFetchFeed curl code {d}\n", .{code});
+        defer client.deinit();
 
-        // add null byte
-        try fifo.writer.writeByte(0);
+        var result_body = std.Io.Writer.Allocating.init(arena);
+        defer result_body.deinit();
 
-        const tempslice = fifo.writer.buffered();
-        contents = tempslice[0 .. tempslice.len - 1 :0];
+        _ = client.fetch(.{ .location = .{ .url = url }, .response_writer = &result_body.writer }) catch |err| {
+            dvui.dialog(@src(), .{}, .{ .window = g_win, .title = "Network Error", .message = try std.fmt.allocPrint(arena, "error {any}\ntrying to fetch url:\n{s}", .{ err, url }) });
+            return;
+        };
+
+        contents = std.fmt.allocPrintSentinel(arena, "{s}", .{result_body.written()}, 0) catch @panic("OOM");
 
         std.debug.print("  bgFetchFeed writing \"{s}\"\n", .{filename});
-        const file = std.fs.cwd().createFile(filename, .{}) catch |err| switch (err) {
-            error.FileNotFound => return,
-            else => |e| return e,
+        std.Io.Dir.cwd().writeFile(dvui.io, .{ .sub_path = filename, .data = result_body.written() }) catch |err| {
+            std.debug.print("error {any} writing to {s}\n", .{ err, filename });
         };
-        defer file.close();
-
-        try file.writeAll(contents);
     }
 
     const doc = c.xmlReadDoc(contents.ptr, null, null, 0);
@@ -550,15 +417,13 @@ fn bgFetchFeed(arena: std.mem.Allocator, rowid: u32, url: []const u8) !void {
 
 fn bgUpdateFeed(arena: std.mem.Allocator, rowid: u32) !void {
     std.debug.print("bgUpdateFeed {d} TODO\n", .{rowid});
-    _ = arena;
-    // FIXME
-    //if (try dbRow(arena, "SELECT url FROM podcast WHERE rowid = ?", []const u8, .{rowid})) |url| {
-    //    std.debug.print("  updating url {s}\n", .{url});
-    //    var timer = try std.time.Timer.start();
-    //    try bgFetchFeed(arena, rowid, url);
-    //    const timens = timer.read();
-    //    std.debug.print("  fetch took {d}ms\n", .{timens / 1000000});
-    //}
+    if (try dbRow(arena, "SELECT url FROM podcast WHERE rowid = ?", []const u8, .{rowid})) |url| {
+        std.debug.print("  updating url {s}\n", .{url});
+        const before = std.Io.Clock.awake.now(dvui.io).toMilliseconds();
+        try bgFetchFeed(arena, rowid, url);
+        const after = std.Io.Clock.awake.now(dvui.io).toMilliseconds();
+        std.debug.print("  fetch took {d}ms\n", .{(after - before)});
+    }
 }
 
 fn mainGui() !void {
@@ -725,8 +590,7 @@ fn podcastSide(paned: *dvui.PanedWidget) !void {
             const title = try dbRow(dvui.currentWindow().arena(), "SELECT title FROM podcast WHERE rowid=?", []const u8, .{rowid}) orelse "Error: No Title";
             var margin: dvui.Rect = .{ .x = 8, .y = 0, .w = 8, .h = 0 };
             var border: dvui.Rect = .{ .x = 1, .y = 0, .w = 1, .h = 0 };
-            // FIXME
-            //var corner = dvui.Rect.all(0);
+            var corners: dvui.CornerRect = .{};
 
             if (i != 1) {
                 border.y = 1;
@@ -735,15 +599,15 @@ fn podcastSide(paned: *dvui.PanedWidget) !void {
             if (i == 1) {
                 margin.y = 8;
                 border.y = 1;
-                //corner.x = 9;
-                //corner.y = 9;
+                corners.tl = .default;
+                corners.tr = .default;
             }
 
             if (i == num_podcasts) {
                 margin.h = 8;
                 border.h = 1;
-                //corner.w = 9;
-                //corner.h = 9;
+                corners.bl = .default;
+                corners.br = .default;
             }
 
             var box = dvui.box(@src(), .{ .dir = .horizontal }, .{
@@ -752,7 +616,7 @@ fn podcastSide(paned: *dvui.PanedWidget) !void {
                 .margin = margin,
                 .border = border,
                 .background = true,
-                //.corner_radius = corner,
+                .corners = corners,
                 .min_size_content = .{ .h = 40 },
             });
             defer box.deinit();
@@ -799,7 +663,7 @@ fn podcastSide(paned: *dvui.PanedWidget) !void {
 
             if (dvui.button(@src(), title, .{}, .{
                 .margin = .{},
-                //.corner_radius = corner,
+                .corners = corners,
                 .expand = .both,
             })) {
                 g_podcast_id_on_right = rowid;
@@ -833,7 +697,7 @@ fn episodeSide(paned: *dvui.PanedWidget) !void {
 
     if (g_db) |*db| {
         const num_episodes = try dbRow(dvui.currentWindow().arena(), "SELECT count(*) FROM episode WHERE podcast_id = ?", usize, .{g_podcast_id_on_right}) orelse 0;
-        const height: f32 = 120;
+        const height: f32 = 80;
 
         const tmpId = dvui.parentGet().extendId(@src(), 0);
         var scroll_info: dvui.ScrollInfo = .{ .vertical = .given };
@@ -860,15 +724,16 @@ fn episodeSide(paned: *dvui.PanedWidget) !void {
             defer cursor += height;
             const r = dvui.Rect{ .x = 0, .y = cursor, .w = 0, .h = height };
             if (visibleRect.intersect(r).h > 0) {
-                var tl = dvui.textLayout(@src(), .{}, .{ .id_extra = episode.rowid, .expand = .horizontal, .rect = r });
+                var tl: dvui.TextLayoutWidget = undefined;
+                tl.init(@src(), .{}, .{ .id_extra = episode.rowid, .expand = .horizontal, .rect = r, .style = .window, .corners = .default, .border = .all(1), .margin = .all(1) });
                 defer tl.deinit();
 
-                var cbox = dvui.box(@src(), .{}, .{ .gravity_x = 1.0 });
+                var cbox = dvui.box(@src(), .{ .dir = .horizontal }, .{ .gravity_x = 1.0 });
 
                 const filename = try std.fmt.allocPrint(dvui.currentWindow().arena(), "episode_{d}.aud", .{episode.rowid});
                 const file = std.Io.Dir.cwd().openFile(dvui.io, filename, .{}) catch null;
 
-                if (dvui.buttonIcon(@src(), "play", dvui.entypo.controller_play, .{}, .{}, .{ .padding = dvui.Rect.all(6), .min_size_content = .{ .h = 18 } })) {
+                if (dvui.buttonIcon(@src(), "play", dvui.entypo.controller_play, .{}, .{}, .{ .gravity_x = 1.0, .padding = dvui.Rect.all(6), .min_size_content = .{ .h = 18 } })) {
                     if (file == null) {
                         // TODO: make the play button disabled, and if you click it, it puts this out as a toast
                         dvui.dialog(@src(), .{}, .{ .title = "Error", .message = try std.fmt.allocPrint(dvui.currentWindow().arena(), "Must download first", .{}) });
@@ -925,23 +790,56 @@ fn episodeSide(paned: *dvui.PanedWidget) !void {
                 const year_day = epoch_day.calculateYearDay();
                 const month_day = year_day.calculateMonthDay();
 
-                dvui.label(@src(), "{d}/{d}/{d}", .{ year_day.year % 1000, month_day.month.numeric(), month_day.day_index }, .{ .font = dvui.Font.theme(.body).larger(-2), .padding = .{} });
-
                 const hrs = @floor(episode.duration / 60.0 / 60.0);
                 const mins = @floor((episode.duration - (hrs * 60.0 * 60.0)) / 60.0);
-                const secs = @floor(episode.duration - (hrs * 60.0 * 60.0) - (mins * 60.0));
-                dvui.label(@src(), "{d:0>2}:{d:0>2}:{d:0>2}", .{ hrs, mins, secs }, .{ .font = dvui.Font.theme(.body).larger(-2), .padding = .{} });
+
+                dvui.label(@src(), "{d}/{d}/{d} {d:0>2}:{d:0>2}", .{ year_day.year % 1000, month_day.month.numeric(), month_day.day_index, hrs, mins }, .{ .font = dvui.Font.theme(.body).larger(-2), .padding = .{} });
 
                 tbox.deinit();
 
-                tl.processEvents();
+                //if (tl.touchEditing()) |floating_widget| {
+                //    defer floating_widget.deinit();
+                //    tl.touchEditingMenu();
+                //}
+                //tl.processEvents();
 
-                tl.format("{s}", .{episode.title}, .{ .font = dvui.Font.theme(.title) });
-                tl.addText("\n\n", .{});
+                tl.format("{s}", .{episode.title}, .{ .font = dvui.Font.theme(.body) });
+
+                const open = dvui.dataGetPtrDefault(null, tl.data().id, "popup_open", bool, false);
+                if (dvui.clicked(tl.data(), .{})) {
+                    open.* = true;
+                }
+
+                if (dvui.popup(@src(), .{ .open_flag = open }, .{ .max_size_content = .width(400) })) |p| {
+                    defer p.deinit();
+
+                    {
+                        var hbox = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .horizontal });
+                        defer hbox.deinit();
+
+                        if (dvui.buttonIcon(@src(), "close", dvui.entypo.cross, .{}, .{}, .{ .corners = .all(1000) })) {
+                            open.* = false;
+                        }
+
+                        var tl2 = dvui.textLayout(@src(), .{}, .{ .background = false });
+                        defer tl2.deinit();
+
+                        tl2.addText(episode.title, .{ .font = .theme(.heading) });
+                    }
+
+                    {
+                        var tl2 = dvui.textLayout(@src(), .{}, .{});
+                        defer tl2.deinit();
+
+                        tl2.addText(episode.description, .{});
+                    }
+                }
+
+                //tl.addText("\n\n", .{});
 
                 //const lorem = "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum.";
                 //try tl.addText(lorem, .{});
-                tl.addText(episode.description, .{ .font = dvui.Font.theme(.body) });
+                //tl.addText(episode.description, .{ .font = dvui.Font.theme(.body) });
             }
         }
     }
@@ -1602,7 +1500,7 @@ fn bg_thread() !void {
             .update_feed => {
                 try bgUpdateFeed(arena, t.rowid);
             },
-            .download_episode => {
+            .download_episode => blk: {
                 const episode = try dbRow(arena, Episode.query_one, Episode, .{t.rowid}) orelse break;
 
                 if (DEBUG) {
@@ -1610,51 +1508,44 @@ fn bg_thread() !void {
                 } else {
                     std.debug.print("downloading url {s}\n", .{episode.enclosure_url});
 
-                    const easy = c.curl_easy_init() orelse return error.FailedInit;
-                    defer c.curl_easy_cleanup(easy);
-
-                    const urlZ = try std.fmt.allocPrintSentinel(arena, "{s}", .{episode.enclosure_url}, 0);
-                    try tryCurl(c.curl_easy_setopt(easy, c.CURLOPT_URL, urlZ.ptr));
-                    try tryCurl(c.curl_easy_setopt(easy, c.CURLOPT_SSL_VERIFYPEER, @as(c_ulong, 0)));
-                    try tryCurl(c.curl_easy_setopt(easy, c.CURLOPT_ACCEPT_ENCODING, "gzip"));
-                    try tryCurl(c.curl_easy_setopt(easy, c.CURLOPT_FOLLOWLOCATION, @as(c_ulong, 1)));
-                    try tryCurl(c.curl_easy_setopt(easy, c.CURLOPT_VERBOSE, @as(c_ulong, 1)));
-
-                    try tryCurl(c.curl_easy_setopt(easy, c.CURLOPT_WRITEFUNCTION, struct {
-                        fn writeFn(ptr: ?[*]u8, size: usize, nmemb: usize, data: ?*anyopaque) callconv(.c) usize {
-                            _ = size;
-                            const slice = (ptr orelse return 0)[0..nmemb];
-                            const fifo: *std.io.Writer.Allocating = @ptrCast(@alignCast(data orelse return 0));
-
-                            fifo.writer.writeAll(slice) catch return 0;
-                            return nmemb;
-                        }
-                    }.writeFn));
-
-                    // don't deinit the fifo, it's using arena anyway and we need the contents later
-                    var fifo = std.io.Writer.Allocating.init(arena);
-                    try tryCurl(c.curl_easy_setopt(easy, c.CURLOPT_WRITEDATA, &fifo));
-                    tryCurl(c.curl_easy_perform(easy)) catch |err| {
-                        dvui.dialog(@src(), .{}, .{ .window = g_win, .title = "Network Error", .message = try std.fmt.allocPrint(arena, "curl error {any}\ntrying to fetch url:\n{s}", .{ err, urlZ }) });
+                    var client: std.http.Client = .{
+                        .allocator = arena,
+                        .io = dvui.io,
                     };
-                    var code: isize = 0;
-                    try tryCurl(c.curl_easy_getinfo(easy, c.CURLINFO_RESPONSE_CODE, &code));
-                    std.debug.print("  download_episode {d} curl code {d}\n", .{ t.rowid, code });
-
-                    // add null byte
-                    try fifo.writer.writeByte(0);
-
-                    const tempslice = fifo.writer.buffered();
+                    defer client.deinit();
 
                     const filename = try std.fmt.allocPrint(arena, "episode_{d}.aud", .{t.rowid});
-                    const file = std.fs.cwd().createFile(filename, .{}) catch |err| {
+
+                    const cwd = std.Io.Dir.cwd();
+
+                    const tempname = "temp_downloading";
+                    const file = cwd.createFile(dvui.io, tempname, .{}) catch |err| {
                         dvui.dialog(@src(), .{}, .{ .window = g_win, .title = "File Error", .message = try std.fmt.allocPrint(arena, "error {any}\ntrying to write to file:\n{s}", .{ err, filename }) });
                         break;
                     };
 
-                    try file.writeAll(tempslice[0 .. tempslice.len - 1 :0]);
-                    file.close();
-                    std.debug.print("  downloaded episode {d} to file {s}\n", .{ t.rowid, try std.fs.cwd().realpathAlloc(arena, filename) });
+                    var write_buffer: [8000]u8 = undefined;
+                    var fwriter = file.writer(dvui.io, &write_buffer);
+
+                    _ = client.fetch(.{ .location = .{ .url = episode.enclosure_url }, .response_writer = &fwriter.interface }) catch |err| {
+                        std.debug.print("error fetch {t}\n", .{err});
+                        cwd.deleteFile(dvui.io, tempname) catch |err2| {
+                            std.debug.print("error delete 1 {t}\n", .{err2});
+                        };
+                        break :blk;
+                    };
+
+                    file.close(dvui.io);
+
+                    cwd.rename(tempname, cwd, filename, dvui.io) catch |err| {
+                        std.debug.print("error rename {t}\n", .{err});
+                        cwd.deleteFile(dvui.io, tempname) catch |err2| {
+                            std.debug.print("error delete 2 {t}\n", .{err2});
+                        };
+                        break :blk;
+                    };
+
+                    std.debug.print("  downloaded episode {d} to file {s}\n", .{ t.rowid, filename });
                 }
             },
         }

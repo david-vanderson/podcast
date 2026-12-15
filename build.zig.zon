@@ -15,8 +15,8 @@
         },
         .ffmpeg = .{
             .path = "../ffmpeg",
-            //.url = "git+https://github.com/allyourcodebase/ffmpeg?ref=main#115295bda8cc25b2f468c0aa674891af706ab437",
-            //.hash = "ffmpeg-8.1.1-6-zT7QA6DlUQQylPHt_7XeseL7QHuOZ5bWgxovMUNNtMG8",
+            //.url = "git+https://github.com/allyourcodebase/ffmpeg?ref=main#f7020e30bef9bf2c0d63a9d2ffcf7d225a033e48",
+            //.hash = "ffmpeg-9.0.1-unreleased+8.1.3-zT7QA-LFUwTvG6-YgQY-1iIAWkTjdVvSNe-Gj2fw0Ykh",
         },
         .libxml2 = .{
             .url = "git+https://github.com/allyourcodebase/libxml2?ref=master#5df5e2832f9427aa3e587247fc9b1891549e8022",
@@ -26,10 +26,6 @@
             .url = "git+https://github.com/vrischmann/zig-sqlite?ref=master#1eba1e490629897e71dc3a23aad6fe9a319e0c82",
             .hash = "sqlite-3.48.0-F2R_azOoDgB4eu7BHE5c8WtBnKufFQnhD1xqD5TgTxg4",
         },
-        //.libcurl = .{
-        //    .url = "git+https://github.com/david-vanderson/curl?ref=master#b1cf907c45cb199f3734d74090a7d13a9413cfd3",
-        //    .hash = "libcurl-7.88.1-crG7aa-HBwFV-7weYELf3M_h5r5Uje2rA53BLN9i6PEJ",
-        //},
     },
     .paths = .{""},
 }
