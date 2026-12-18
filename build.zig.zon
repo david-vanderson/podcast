@@ -5,18 +5,18 @@
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .dvui = .{
-            .path = "../dvui",
-            //.url = "https://github.com/david-vanderson/gui/archive/a605fc7eb4e92f76fd6d7cf7143d7a4137330bde.tar.gz",
-            //.hash = "dvui-0.4.0-dev-AQFJmcB91gAGVRax3uauPaa1Ub0YQNYXz_qFVYDMJ_uO",
+            //.path = "../dvui",
+            .url = "git+https://github.com/david-vanderson/dvui?ref=main#9b3b721599987afaf1581daf61f66afdc90f4ad4",
+            .hash = "dvui-0.6.0-dev-AQFJmR85BAGO2fOE_uN3PVCwCIQAL7UULn_Ldel2x7FG",
         },
         .translate_c = .{
             .url = "git+https://codeberg.org/ziglang/translate-c?ref=zig-0.17.x#02ff0c523fb92a38939b04d0145c4a9602a74d56",
             .hash = "translate_c-2.0.0-Q_BUWltOBwBYABF84EUL208pIFeUIwbBs29FmVBaafN5",
         },
         .ffmpeg = .{
-            .path = "../ffmpeg",
-            //.url = "git+https://github.com/allyourcodebase/ffmpeg?ref=main#f7020e30bef9bf2c0d63a9d2ffcf7d225a033e48",
-            //.hash = "ffmpeg-9.0.1-unreleased+8.1.3-zT7QA-LFUwTvG6-YgQY-1iIAWkTjdVvSNe-Gj2fw0Ykh",
+            //.path = "../ffmpeg",
+            .url = "git+https://github.com/allyourcodebase/ffmpeg?ref=main#5c75f9fc05e662579be7d2dac56a7984fd3c33e4",
+            .hash = "ffmpeg-8.1.1-6-zT7QA1flUQT2kNvSzmvIiWocpqh3HRw-Wf5CZWrRyujz",
         },
         .libxml2 = .{
             .url = "git+https://github.com/allyourcodebase/libxml2?ref=master#5df5e2832f9427aa3e587247fc9b1891549e8022",
